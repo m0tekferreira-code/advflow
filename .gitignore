@@ -1,0 +1,15 @@
+# Credenciais — NUNCA commitar
+.env
+.env.local
+.env*.local
+
+# Next.js
+.next/
+out/
+
+# Node
+node_modules/
+
+# Misc
+.DS_Store
+*.log
