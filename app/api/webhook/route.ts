@@ -212,7 +212,9 @@ export async function POST(req: Request) {
         }
 
         const { text, leadData } = result;
-        let responseText = text || 'Desculpe, não entendi. Pode repetir?';
+        let responseText = text || (leadData
+            ? 'Obrigado! Recebi todos os seus dados. Nossa equipe entrará em contato em breve.'
+            : 'Desculpe, não entendi. Pode repetir?');
 
         // 6. Salvar histórico (texto do modelo, sem os metadados da tool call)
         await supabase.from('mensagens').insert([
@@ -235,9 +237,6 @@ export async function POST(req: Request) {
                 },
                 { onConflict: 'user_id,whatsapp_id' },
             );
-            if (!responseText) {
-                responseText = 'Obrigado! Recebi todos os seus dados. Nossa equipe entrará em contato em breve.';
-            }
         } else {
             await supabase.from('leads').upsert(
                 {
