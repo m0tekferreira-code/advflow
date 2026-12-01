@@ -84,11 +84,19 @@ export default function Dashboard() {
         router.push('/');
     };
 
+    const webhookUrl = typeof window !== 'undefined' ? `${window.location.origin}/api/webhook` : '';
+
     const copyWebhookUrl = () => {
-        const url = `${window.location.origin}/api/webhook?token=${config.webhook_token}`;
-        navigator.clipboard.writeText(url);
+        navigator.clipboard.writeText(webhookUrl);
         setCopied(true);
         setTimeout(() => setCopied(false), 2000);
+    };
+
+    const [copiedToken, setCopiedToken] = useState(false);
+    const copyToken = () => {
+        navigator.clipboard.writeText(config.webhook_token);
+        setCopiedToken(true);
+        setTimeout(() => setCopiedToken(false), 2000);
     };
 
     const set = (field) => (e) => setConfig(c => ({ ...c, [field]: e.target.value }));
@@ -200,15 +208,27 @@ export default function Dashboard() {
                                 {/* URL do Webhook */}
                                 {config.webhook_token && (
                                     <div>
-                                        <h2 className="text-xl font-bold mb-2">URL do Webhook</h2>
-                                        <p className="text-slate-400 text-sm mb-4">Configure esta URL na Evolution API para receber as mensagens do WhatsApp.</p>
-                                        <div className="flex items-center gap-2 bg-slate-800 rounded-xl px-4 py-3">
-                                            <code className="text-xs text-amber-400 flex-1 truncate">
-                                                {typeof window !== 'undefined' ? `${window.location.origin}/api/webhook?token=${config.webhook_token}` : '...'}
-                                            </code>
-                                            <button type="button" onClick={copyWebhookUrl} className="shrink-0 text-slate-400 hover:text-white transition">
-                                                {copied ? <Check size={16} className="text-green-400" /> : <Copy size={16} />}
-                                            </button>
+                                        <h2 className="text-xl font-bold mb-2">Webhook</h2>
+                                        <p className="text-slate-400 text-sm mb-4">Configure na Evolution API: URL abaixo + header <code className="text-amber-400 text-xs">x-webhook-token</code> com o token.</p>
+                                        <div className="space-y-3">
+                                            <div>
+                                                <div className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1.5">URL</div>
+                                                <div className="flex items-center gap-2 bg-slate-800 rounded-xl px-4 py-3">
+                                                    <code className="text-xs text-amber-400 flex-1 truncate">{webhookUrl}</code>
+                                                    <button type="button" onClick={copyWebhookUrl} className="shrink-0 text-slate-400 hover:text-white transition">
+                                                        {copied ? <Check size={16} className="text-green-400" /> : <Copy size={16} />}
+                                                    </button>
+                                                </div>
+                                            </div>
+                                            <div>
+                                                <div className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1.5">Header: x-webhook-token</div>
+                                                <div className="flex items-center gap-2 bg-slate-800 rounded-xl px-4 py-3">
+                                                    <code className="text-xs text-slate-400 flex-1 truncate">{config.webhook_token}</code>
+                                                    <button type="button" onClick={copyToken} className="shrink-0 text-slate-400 hover:text-white transition">
+                                                        {copiedToken ? <Check size={16} className="text-green-400" /> : <Copy size={16} />}
+                                                    </button>
+                                                </div>
+                                            </div>
                                         </div>
                                     </div>
                                 )}

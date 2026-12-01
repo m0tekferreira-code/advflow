@@ -1,79 +1,158 @@
-# ADVFLOW - Agente de IA para Advocacia
+# ADVFLOW
 
-Este projeto é uma aplicação web desenvolvida em **Next.js** que atua como um sistema de automação de atendimento e gestão de leads para escritórios de advocacia. Ele utiliza Inteligência Artificial (**Google Gemini**) para interagir com clientes via **WhatsApp** (através da Evolution API), qualificando leads e coletando informações iniciais (briefing).
+Agente de IA para escritórios de advocacia que capta e qualifica leads via WhatsApp automaticamente. O cliente manda uma mensagem, o agente coleta nome, escritório, especialidades e diferencial em conversa natural, e o briefing aparece organizado no painel — sem intervenção humana.
 
-## 🚀 Funcionalidades
+---
 
-### 1. Dashboard Administrativo (`app/page.jsx`)
-Uma interface moderna e responsiva para acompanhamento em tempo real:
-*   **Métricas**: Visualização de Total de Leads, Leads em Aberto e Taxa de Conversão.
-*   **Lista de Leads**: Tabela com nome do advogado, status (ex: "Em Produção", "Aguardando Dados"), data e ações rápidas.
-*   **Configurações**: Área para gerenciar as chaves de API do Gemini e da Evolution API, além da URL da instância do WhatsApp.
+## Como funciona
 
-### 2. Agente de IA via Webhook (`app/api/webhook/route.ts`)
-Um endpoint de API que processa mensagens recebidas do WhatsApp:
-*   **Interação Natural**: Utiliza o modelo `Gemini 2.5 Flash` para conversar com o cliente como um assistente de vendas da "ADV Digital".
-*   **Coleta de Dados**: O assistente é instruído a coletar progressivamente:
-    *   Nome do Advogado
-    *   Nome do Escritório
-    *   Áreas de Atuação
-    *   Principal Diferencial
-*   **Persistência**: Salva todo o histórico de conversa e o status do lead no **Supabase**.
-*   **Retry Logic**: Implementa lógica de re-tentativa (exponential backoff) para chamadas de API externas, garantindo robustez.
-
-## 🛠️ Tecnologias Utilizadas
-
-*   **Frontend**: React, Next.js (App Router), Tailwind CSS, Lucide React (ícones).
-*   **Backend**: Next.js API Routes.
-*   **Banco de Dados**: Supabase (PostgreSQL).
-*   **IA**: Google Gemini 2.5 Flash Preview.
-*   **Mensageria**: Evolution API (Integração com WhatsApp).
-
-## ⚙️ Configuração do Ambiente
-
-Para rodar este projeto, você precisará configurar as variáveis de ambiente e o banco de dados.
-
-### Variáveis de Ambiente (`.env`)
-Certifique-se de ter um arquivo `.env` na raiz do projeto com as credenciais do Supabase:
-
-```env
-NEXT_PUBLIC_SUPABASE_URL=sua_url_do_supabase
-NEXT_PUBLIC_SUPABASE_ANON_KEY=sua_chave_anonima_do_supabase
+```
+Cliente (WhatsApp)
+      │
+      ▼ mensagem
+Evolution API ──► POST /api/webhook
+                        │
+                        ├─ busca config por x-webhook-token
+                        ├─ carrega histórico (últimas 40 mensagens)
+                        │
+                        ├─► Gemini 2.5 Flash  ┐  function calling nativo
+                        │   ou Groq Llama 70B ┘  (tool: registrar_lead)
+                        │
+                        ├─ se tool chamada → salva lead no Supabase
+                        ├─ salva turno no histórico
+                        │
+                        └─► Evolution API → resposta ao cliente
 ```
 
-### Estrutura do Banco de Dados (Supabase)
-O sistema espera as seguintes tabelas no Supabase:
+---
 
-1.  **`configuracoes`**:
-    *   `gemini_api_key`: Chave da API do Google Gemini.
-    *   `evolution_api_url`, `evolution_api_key`, `evolution_instance`: Credenciais da Evolution API.
+## Conceitos de IA utilizados
 
-2.  **`mensagens`**:
-    *   `whatsapp_id`: ID do usuário no WhatsApp.
-    *   `role`: 'user' ou 'model'.
-    *   `content`: Conteúdo da mensagem.
-    *   `created_at`: Data e hora.
+### Function Calling (Tool Use)
+O agente não usa regex para extrair dados. Ele declara uma função `registrar_lead` para o modelo, com os parâmetros tipados (`nome_advogado`, `nome_escritorio`, `especialidades`, `diferencial`). Quando o modelo decide que coletou todos os dados confirmados, ele chama a função em vez de gerar texto — e o servidor captura os argumentos estruturados diretamente.
 
-3.  **`leads`**:
-    *   `whatsapp_id`: Identificador do lead.
-    *   `status`: Status atual (ex: 'Briefing Concluído').
-    *   Outros campos conforme necessidade.
+Isso é mais robusto que parsing de texto: o modelo só chama a função quando tem certeza, e os dados chegam no tipo correto sem risco de falhar num JSON malformado.
 
-## 📦 Como Usar
+### Multi-provider: Gemini e Groq
+O usuário escolhe o provedor no painel. Os dois suportam function calling, mas com schemas de API diferentes:
 
-1.  **Instalação**: Instale as dependências (assumindo que há um `package.json` configurado):
-    ```bash
-    npm install
-    ```
+| | Gemini | Groq (OpenAI-compatible) |
+|---|---|---|
+| Declaração | `tools[].function_declarations` | `tools[].function.{name,parameters}` |
+| Resposta | `parts[].functionCall.args` | `message.tool_calls[].function.arguments` |
+| Config | `tool_config.function_calling_config` | `tool_choice: "auto"` |
 
-2.  **Execução**: Inicie o servidor de desenvolvimento:
-    ```bash
-    npm run dev
-    ```
+### Memória por conversa (janela deslizante)
+O histórico de cada conversa fica no Supabase. A cada turno, o webhook busca as **40 mensagens mais recentes** (ordem decrescente, depois invertida para o modelo), garantindo que a janela de contexto sempre contenha as trocas mais atuais — conversas longas não ficam presas nos primeiros 40 turnos.
 
-3.  **Webhook**: Configure a URL do seu webhook na Evolution API para apontar para `https://seu-dominio.com/api/webhook`.
+### Multi-tenancy
+Cada escritório tem um `webhook_token` único gerado automaticamente. O webhook autentica por esse token (header `x-webhook-token`) e todas as queries ao banco são escopadas pelo `user_id` correspondente. RLS (Row Level Security) no Supabase garante isolamento mesmo se a service role key for usada.
 
-## 📝 Notas sobre o Código
+---
 
-*   **`app/page.jsx`**: Contém a lógica de UI, incluindo mocks de dados para visualização inicial e formulários de configuração.
-*   **`app/api/webhook/route.ts`**: Contém a lógica de negócios do bot, incluindo a integração com o Gemini e o controle de fluxo da conversa.
+## Stack
+
+| Camada | Tecnologia |
+|---|---|
+| Framework | Next.js 15 (App Router) |
+| Auth | Supabase Auth + @supabase/ssr |
+| Banco | Supabase (PostgreSQL) + RLS |
+| IA — opção 1 | Google Gemini 2.5 Flash |
+| IA — opção 2 | Groq Llama 3.3 70B Versatile |
+| WhatsApp | Evolution API |
+| Deploy | Vercel |
+
+---
+
+## Estrutura
+
+```
+app/
+├── page.jsx                    # Landing page (pública)
+├── login/page.jsx              # Login / cadastro (Supabase Auth)
+├── dashboard/page.jsx          # Painel de leads + configurações
+└── api/
+    ├── webhook/route.ts        # Agente IA + function calling
+    └── auth/callback/route.ts  # Callback OAuth do Supabase
+lib/
+├── supabase/client.js          # Browser client (@supabase/ssr)
+└── supabase/server.js          # Server client (cookies)
+middleware.ts                   # Proteção de rotas /dashboard
+setup_database.sql              # Schema completo + RLS policies
+```
+
+---
+
+## Banco de dados
+
+```sql
+-- Uma linha por usuário; webhook_token gerado automaticamente (gen_random_uuid())
+configuracoes (user_id, webhook_token, ai_provider, gemini_api_key,
+               gemini_model, groq_api_key, groq_model,
+               evolution_api_url, evolution_api_key, evolution_instance)
+
+-- Histórico de cada conversa, escopado por user_id
+mensagens (user_id, whatsapp_id, role, content, created_at)
+
+-- Leads captados, unicidade por (user_id, whatsapp_id)
+leads (user_id, whatsapp_id, status, nome_advogado, nome_escritorio,
+       especialidades, diferencial, created_at, updated_at)
+```
+
+RLS habilitado em todas as tabelas. O webhook usa a service role key (bypass de RLS) e filtra manualmente por `user_id`.
+
+---
+
+## Configuração
+
+### 1. Supabase
+
+No **SQL Editor** do Supabase, execute o arquivo `setup_database.sql`.
+
+Em **Authentication → Settings**, desative "Confirm email" se quiser cadastro direto (recomendado para portfólio).
+
+### 2. Variáveis de ambiente
+
+```env
+# Supabase — anon key (pública, usada no frontend)
+NEXT_PUBLIC_SUPABASE_URL=https://xxxx.supabase.co
+NEXT_PUBLIC_SUPABASE_ANON_KEY=eyJ...
+
+# Supabase — service role key (privada, usada apenas no webhook server-side)
+SUPABASE_SERVICE_ROLE_KEY=eyJ...
+```
+
+> A `SUPABASE_SERVICE_ROLE_KEY` **nunca** deve ir para o browser. No Vercel, adicione-a como variável de ambiente sem o prefixo `NEXT_PUBLIC_`.
+
+### 3. Configurações no painel
+
+Após criar sua conta, acesse **Integrações** no dashboard e configure:
+
+- **Provedor de IA**: Gemini (Google AI Studio) ou Groq (console.groq.com)
+- **Evolution API**: URL do servidor, nome da instância, API key
+
+### 4. Evolution API
+
+No painel da Evolution API, configure o webhook da sua instância:
+
+- **URL**: `https://seu-dominio.vercel.app/api/webhook`
+- **Header**: `x-webhook-token: <token exibido no painel>`
+- **Evento**: `messages.upsert`
+
+O token fica no header (não na URL) para não aparecer em logs de acesso.
+
+---
+
+## Rodando localmente
+
+```bash
+npm install
+cp .env.example .env   # preencha com suas credenciais
+npm run dev            # → http://localhost:3000
+```
+
+---
+
+## Deploy
+
+Conecte o repositório na [Vercel](https://vercel.com) e adicione as três variáveis de ambiente. O deploy é automático a cada push na branch `main`.

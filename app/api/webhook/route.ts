@@ -7,6 +7,36 @@ const supabase = createClient(
     process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
+// ── Tipos ─────────────────────────────────────────────────────────────────────
+
+type Turn = { role: 'user' | 'model'; parts: { text: string }[] };
+
+type LeadData = {
+    nome_advogado:   string;
+    nome_escritorio: string;
+    especialidades:  string;
+    diferencial:     string;
+};
+
+type AIResult = { text: string; leadData: LeadData | null };
+
+// ── Definição da função (tool) compartilhada ──────────────────────────────────
+
+const TOOL_NAME = 'registrar_lead';
+
+const TOOL_PARAMS = {
+    type: 'object',
+    properties: {
+        nome_advogado:   { type: 'string', description: 'Nome completo do advogado' },
+        nome_escritorio: { type: 'string', description: 'Nome do escritório de advocacia' },
+        especialidades:  { type: 'string', description: 'Áreas de atuação separadas por vírgula' },
+        diferencial:     { type: 'string', description: 'Principal diferencial do escritório' },
+    },
+    required: ['nome_advogado', 'nome_escritorio', 'especialidades', 'diferencial'],
+};
+
+const TOOL_DESCRIPTION = 'Registra os dados completos do lead após confirmar todas as informações com o advogado.';
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 async function fetchWithRetry(url: string, options: RequestInit, retries = 5, backoff = 1000): Promise<any> {
@@ -21,9 +51,15 @@ async function fetchWithRetry(url: string, options: RequestInit, retries = 5, ba
     }
 }
 
-type Turn = { role: 'user' | 'model'; parts: { text: string }[] };
+// ── Gemini: function calling nativo ──────────────────────────────────────────
 
-async function callGemini(systemPrompt: string, history: Turn[], userMessage: string, apiKey: string, model: string): Promise<string> {
+async function callGemini(
+    systemPrompt: string,
+    history: Turn[],
+    userMessage: string,
+    apiKey: string,
+    model: string,
+): Promise<AIResult> {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
     const res = await fetchWithRetry(url, {
         method: 'POST',
@@ -31,32 +67,92 @@ async function callGemini(systemPrompt: string, history: Turn[], userMessage: st
         body: JSON.stringify({
             system_instruction: { parts: [{ text: systemPrompt }] },
             contents: [...history, { role: 'user', parts: [{ text: userMessage }] }],
+            tools: [{
+                function_declarations: [{
+                    name: TOOL_NAME,
+                    description: TOOL_DESCRIPTION,
+                    parameters: TOOL_PARAMS,
+                }],
+            }],
+            tool_config: { function_calling_config: { mode: 'AUTO' } },
         }),
     });
-    return res.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+
+    const parts: any[] = res.candidates?.[0]?.content?.parts ?? [];
+    const funcPart = parts.find((p: any) => p.functionCall?.name === TOOL_NAME);
+    const textPart = parts.find((p: any) => p.text);
+
+    return {
+        text:     textPart?.text ?? '',
+        leadData: funcPart?.functionCall?.args ?? null,
+    };
 }
 
-async function callGroq(systemPrompt: string, history: Turn[], userMessage: string, apiKey: string, model: string): Promise<string> {
+// ── Groq: tool calling compatível com OpenAI ─────────────────────────────────
+
+async function callGroq(
+    systemPrompt: string,
+    history: Turn[],
+    userMessage: string,
+    apiKey: string,
+    model: string,
+): Promise<AIResult> {
     const messages = [
         { role: 'system', content: systemPrompt },
-        ...history.map(m => ({ role: m.role === 'model' ? 'assistant' : m.role, content: m.parts[0].text })),
+        ...history.map(m => ({
+            role: m.role === 'model' ? 'assistant' : m.role,
+            content: m.parts[0].text,
+        })),
         { role: 'user', content: userMessage },
     ];
+
     const res = await fetchWithRetry('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({ model, messages, temperature: 0.7 }),
+        body: JSON.stringify({
+            model,
+            messages,
+            temperature: 0.7,
+            tools: [{
+                type: 'function',
+                function: {
+                    name: TOOL_NAME,
+                    description: TOOL_DESCRIPTION,
+                    parameters: TOOL_PARAMS,
+                },
+            }],
+            tool_choice: 'auto',
+        }),
     });
-    return res.choices?.[0]?.message?.content ?? '';
+
+    const msg = res.choices?.[0]?.message;
+    const toolCall = msg?.tool_calls?.find((t: any) => t.function?.name === TOOL_NAME);
+
+    let leadData: LeadData | null = null;
+    if (toolCall) {
+        try { leadData = JSON.parse(toolCall.function.arguments); } catch {}
+    }
+
+    return { text: msg?.content ?? '', leadData };
 }
 
 // ── Webhook ───────────────────────────────────────────────────────────────────
 
+const SYSTEM_PROMPT = `Você é um assistente de vendas da ADV Digital.
+Seu objetivo é coletar dados para criar um site jurídico em 48h.
+Colete os seguintes dados, um por vez:
+1. Nome do Advogado
+2. Nome do Escritório
+3. Especialidades (áreas de atuação)
+4. Principal Diferencial
+
+Seja formal, mas prestativo. Pergunte uma coisa por vez e confirme cada resposta antes de avançar.
+Quando tiver todos os 4 dados confirmados pelo advogado, chame a função registrar_lead.`;
+
 export async function POST(req: Request) {
     try {
-        // 1. Autenticar pelo token único do usuário
-        const { searchParams } = new URL(req.url);
-        const token = searchParams.get('token');
+        // 1. Autenticar pelo header x-webhook-token (não expõe o token em logs de URL)
+        const token = req.headers.get('x-webhook-token');
         if (!token) return NextResponse.json({ error: 'Token obrigatório' }, { status: 401 });
 
         // 2. Buscar configuração do usuário pelo token (service role ignora RLS)
@@ -82,86 +178,65 @@ export async function POST(req: Request) {
             messageData.message?.extendedTextMessage?.text;
         if (!userMessage) return NextResponse.json({ ok: true });
 
-        // 4. Histórico da conversa (escopo por user_id + whatsapp_id)
-        const { data: history } = await supabase
+        // 4. Histórico — pega as 40 mensagens MAIS RECENTES, depois inverte para ordem cronológica
+        const { data: historyRaw } = await supabase
             .from('mensagens')
             .select('role, content')
             .eq('user_id', userId)
             .eq('whatsapp_id', whatsappId)
-            .order('created_at', { ascending: true })
+            .order('created_at', { ascending: false })
             .limit(40);
 
-        const formattedHistory: Turn[] = (history ?? []).map(m => ({
-            role: m.role as 'user' | 'model',
-            parts: [{ text: m.content }],
-        }));
+        const formattedHistory: Turn[] = (historyRaw ?? [])
+            .reverse()
+            .map(m => ({
+                role: m.role as 'user' | 'model',
+                parts: [{ text: m.content }],
+            }));
 
-        // 5. Chamar a IA
-        const systemPrompt = `Você é um assistente de vendas da ADV Digital.
-Seu objetivo é coletar dados para criar um site jurídico em 48h.
-Colete os seguintes dados, um por vez:
-1. Nome do Advogado
-2. Nome do Escritório
-3. Especialidades (áreas de atuação)
-4. Principal Diferencial
-
-Seja formal, mas prestativo. Pergunte uma coisa por vez e confirme cada resposta antes de avançar.
-
-IMPORTANTE: Quando o usuário fornecer todos os 4 dados acima, encerre a conversa com exatamente este formato — sem markdown, sem backticks, sem texto antes do [FINALIZADO]:
-
-[FINALIZADO]
-{"nome_advogado":"Nome completo","nome_escritorio":"Nome do escritório","especialidades":"Áreas separadas por vírgula","diferencial":"Texto do diferencial"}`;
-
-        let aiText: string;
+        // 5. Chamar a IA com function calling
+        let result: AIResult;
 
         if (config.ai_provider === 'groq') {
-            aiText = await callGroq(
-                systemPrompt, formattedHistory, userMessage,
+            result = await callGroq(
+                SYSTEM_PROMPT, formattedHistory, userMessage,
                 config.groq_api_key ?? '',
-                config.groq_model ?? 'llama-3.3-70b-versatile'
+                config.groq_model ?? 'llama-3.3-70b-versatile',
             );
         } else {
-            aiText = await callGemini(
-                systemPrompt, formattedHistory, userMessage,
+            result = await callGemini(
+                SYSTEM_PROMPT, formattedHistory, userMessage,
                 config.gemini_api_key ?? '',
-                config.gemini_model ?? 'gemini-2.5-flash'
+                config.gemini_model ?? 'gemini-2.5-flash',
             );
         }
 
-        if (!aiText) aiText = 'Desculpe, não entendi. Pode repetir?';
+        const { text, leadData } = result;
+        let responseText = text || 'Desculpe, não entendi. Pode repetir?';
 
-        // 6. Salvar histórico (com user_id)
+        // 6. Salvar histórico (texto do modelo, sem os metadados da tool call)
         await supabase.from('mensagens').insert([
             { user_id: userId, whatsapp_id: whatsappId, role: 'user',  content: userMessage },
-            { user_id: userId, whatsapp_id: whatsappId, role: 'model', content: aiText },
+            { user_id: userId, whatsapp_id: whatsappId, role: 'model', content: responseText },
         ]);
 
-        let responseText = aiText;
-
-        // 7. Extração de lead
-        if (aiText.includes('[FINALIZADO]')) {
-            try {
-                const jsonMatch = aiText.match(/\[FINALIZADO\]\s*(\{[\s\S]*?\})/);
-                if (jsonMatch?.[1]) {
-                    const leadData = JSON.parse(jsonMatch[1]);
-                    await supabase.from('leads').upsert(
-                        {
-                            user_id: userId,
-                            whatsapp_id: whatsappId,
-                            status: 'Briefing Concluído',
-                            nome_advogado:   leadData.nome_advogado   ?? null,
-                            nome_escritorio: leadData.nome_escritorio ?? null,
-                            especialidades:  leadData.especialidades  ?? null,
-                            diferencial:     leadData.diferencial     ?? null,
-                            updated_at: new Date().toISOString(),
-                        },
-                        { onConflict: 'user_id,whatsapp_id' }
-                    );
-                    responseText = aiText.replace(jsonMatch[0], '').trim();
-                    if (!responseText) responseText = 'Obrigado! Recebi todos os seus dados. Nossa equipe entrará em contato em breve.';
-                }
-            } catch (e) {
-                console.error('Parse do JSON do lead falhou:', e);
+        // 7. Processar resultado do function calling
+        if (leadData) {
+            await supabase.from('leads').upsert(
+                {
+                    user_id: userId,
+                    whatsapp_id: whatsappId,
+                    status: 'Briefing Concluído',
+                    nome_advogado:   leadData.nome_advogado   ?? null,
+                    nome_escritorio: leadData.nome_escritorio ?? null,
+                    especialidades:  leadData.especialidades  ?? null,
+                    diferencial:     leadData.diferencial     ?? null,
+                    updated_at: new Date().toISOString(),
+                },
+                { onConflict: 'user_id,whatsapp_id' },
+            );
+            if (!responseText) {
+                responseText = 'Obrigado! Recebi todos os seus dados. Nossa equipe entrará em contato em breve.';
             }
         } else {
             await supabase.from('leads').upsert(
@@ -171,7 +246,7 @@ IMPORTANTE: Quando o usuário fornecer todos os 4 dados acima, encerre a convers
                     status: 'Em Aberto',
                     updated_at: new Date().toISOString(),
                 },
-                { onConflict: 'user_id,whatsapp_id', ignoreDuplicates: true }
+                { onConflict: 'user_id,whatsapp_id', ignoreDuplicates: true },
             );
         }
 
@@ -179,7 +254,7 @@ IMPORTANTE: Quando o usuário fornecer todos os 4 dados acima, encerre a convers
         await fetch(`${config.evolution_api_url}/message/sendText/${config.evolution_instance}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', apikey: config.evolution_api_key ?? '' },
-            body: JSON.stringify({ number: whatsappId, text: responseText || 'Recebido.' }),
+            body: JSON.stringify({ number: whatsappId, text: responseText }),
         });
 
         return NextResponse.json({ success: true });
